@@ -21,12 +21,46 @@ export type AgeBand = (typeof AGE_BANDS)[number];
 export const MIN_SAMPLE = 50;
 
 /** Read at call time, not at import: on Workers the secrets are not there when modules load. */
-function connectionString(): string | undefined {
+function rawSecret(): string | undefined {
   return process.env.STATS_DATABASE_URL || undefined;
 }
 
 export function statsConfigured(): boolean {
-  return Boolean(connectionString());
+  return Boolean(rawSecret());
+}
+
+/** Accepts a secret pasted with spaces or quotes around it, or as the `psql '<url>'` command. */
+export function normaliseConnectionString(raw: string): string | null {
+  return raw.match(/postgres(?:ql)?:\/\/[^\s'"‘’“”]+/)?.[0] ?? null;
+}
+
+/**
+ * Why the store failed, as a fixed code that is safe to log and to publish. Never add the error's
+ * own message: a URL parse error can quote the connection string, password included.
+ */
+export type StoreErrorCode = 'bad_connection_string' | `store_http_${number}` | 'network_or_other';
+
+class StoreError extends Error {
+  constructor(readonly code: StoreErrorCode) {
+    super(code);
+  }
+}
+
+export function storeErrorCode(err: unknown): StoreErrorCode {
+  return err instanceof StoreError ? err.code : 'network_or_other';
+}
+
+function parseSecret(): { cs: string; hostname: string } {
+  const cs = normaliseConnectionString(rawSecret() ?? '');
+  if (cs) {
+    try {
+      const { hostname } = new URL(cs);
+      if (hostname) return { cs, hostname };
+    } catch {
+      // Falls through: the parse error itself must not travel any further.
+    }
+  }
+  throw new StoreError('bad_connection_string');
 }
 
 /**
@@ -34,16 +68,15 @@ export function statsConfigured(): boolean {
  * them to the column types. STATS_SQL_ENDPOINT only exists so tests can point at a local proxy.
  */
 async function sql(text: string, params: (string | number)[] = []): Promise<{ rows: Record<string, unknown>[] }> {
-  const cs = connectionString();
-  if (!cs) throw new Error('stats not configured');
-  const endpoint = process.env.STATS_SQL_ENDPOINT || `https://${new URL(cs).hostname}/sql`;
+  const { cs, hostname } = parseSecret();
+  const endpoint = process.env.STATS_SQL_ENDPOINT || `https://${hostname}/sql`;
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Neon-Connection-String': cs },
     body: JSON.stringify({ query: text, params: params.map(String) }),
     cache: 'no-store',
   });
-  if (!res.ok) throw new Error(`stats store ${res.status}`);
+  if (!res.ok) throw new StoreError(`store_http_${res.status}`);
   return (await res.json()) as { rows: Record<string, unknown>[] };
 }
 
@@ -109,10 +142,10 @@ export function summarise(band: AgeBand, pairs: [number, number][]): BandStats {
 let cached: { at: number; data: BandStats[] } | null = null;
 const CACHE_MS = 5 * 60 * 1000;
 
-/** Aggregates for every band; null when the feature isn't configured or the store is unreachable. */
-export async function getBandStats(): Promise<BandStats[] | null> {
-  if (!statsConfigured()) return null;
-  if (cached && Date.now() - cached.at < CACHE_MS) return cached.data;
+/** Aggregates for every band, or why there are none (not configured, or the store failed). */
+export async function getBandStats(): Promise<{ bands: BandStats[] } | { error: StoreErrorCode | 'not_configured' }> {
+  if (!statsConfigured()) return { error: 'not_configured' };
+  if (cached && Date.now() - cached.at < CACHE_MS) return { bands: cached.data };
   try {
     await ensureSchema();
     const { rows } = await sql('SELECT band, score, n FROM rpt_scores');
@@ -123,8 +156,10 @@ export async function getBandStats(): Promise<BandStats[] | null> {
       ),
     );
     cached = { at: Date.now(), data };
-    return data;
-  } catch {
-    return null;
+    return { bands: data };
+  } catch (err) {
+    const error = storeErrorCode(err);
+    console.error('stats store failed:', error);
+    return { error };
   }
 }
