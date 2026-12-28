@@ -29,9 +29,12 @@ export function statsConfigured(): boolean {
   return Boolean(rawSecret());
 }
 
-/** Accepts a secret pasted with spaces or quotes around it, or as the `psql '<url>'` command. */
+/**
+ * Accepts a secret pasted with spaces or quotes around it, or as the `psql '<url>'` command.
+ * Only quotes and spaces may follow the URL: anything else means a line wrap or space cut it short.
+ */
 export function normaliseConnectionString(raw: string): string | null {
-  return raw.match(/postgres(?:ql)?:\/\/[^\s'"‘’“”]+/)?.[0] ?? null;
+  return raw.match(/(postgres(?:ql)?:\/\/[^\s'"‘’“”]+)['"‘’“”\s]*$/)?.[1] ?? null;
 }
 
 /**
@@ -55,7 +58,8 @@ function parseSecret(): { cs: string; hostname: string } {
   if (cs) {
     try {
       const { hostname } = new URL(cs);
-      if (hostname) return { cs, hostname };
+      // The password travels to this host, so only Neon's will do (a test proxy replaces it).
+      if (process.env.STATS_SQL_ENDPOINT ? hostname : hostname.endsWith('.neon.tech')) return { cs, hostname };
     } catch {
       // Falls through: the parse error itself must not travel any further.
     }
