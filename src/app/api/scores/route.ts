@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { AGE_BANDS, getBandStats, MIN_SAMPLE, recordScore, statsConfigured, type AgeBand } from '@/lib/stats';
+import { AGE_BANDS, getBandStats, MIN_SAMPLE, recordScore, statsConfigured, storeErrorCode, type AgeBand } from '@/lib/stats';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,10 +11,10 @@ async function hashIp(ip: string): Promise<string> {
 
 /** The live figures for the stats section. Small, cached for five minutes, 503 while the store is off. */
 export async function GET() {
-  const bands = await getBandStats();
-  if (!bands) return NextResponse.json({ ok: false }, { status: 503 });
+  const stats = await getBandStats();
+  if ('error' in stats) return NextResponse.json({ ok: false, error: stats.error }, { status: 503 });
   return NextResponse.json(
-    { ok: true, minSample: MIN_SAMPLE, bands },
+    { ok: true, minSample: MIN_SAMPLE, bands: stats.bands },
     { headers: { 'Cache-Control': 'public, max-age=300, s-maxage=300' } },
   );
 }
@@ -37,7 +37,8 @@ export async function POST(req: Request) {
   try {
     const result = await recordScore(score, band, country, await hashIp(ip));
     return NextResponse.json(result, { status: result.ok ? 200 : 429 });
-  } catch {
+  } catch (err) {
+    console.error('stats store failed:', storeErrorCode(err));
     return NextResponse.json({ ok: false, reason: 'store_error' }, { status: 502 });
   }
 }
